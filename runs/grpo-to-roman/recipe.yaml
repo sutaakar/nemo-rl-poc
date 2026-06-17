@@ -1,0 +1,223 @@
+# GRPO + to_roman code-gen task on OpenShift
+#
+# Single-turn code generation: the model writes a to_roman(n) function,
+# the ToRomanVerifier resources server runs 12 test cases inline and
+# returns reward = passed / total.
+#
+# Usage:
+#   nrl-k8s run runs/grpo-to-roman/recipe.yaml \
+#     --infra runs/grpo-to-roman/infra.yaml \
+#     --raycluster --wait
+
+# ─── GRPO hyperparameters ────────────────────────────────────────────────────
+grpo:
+  max_num_epochs: 10
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 8
+  max_rollout_turns: 1
+  max_num_steps: 20
+  normalize_rewards: true
+  use_leave_one_out_baseline: true
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+  overlong_filtering: false
+  advantage_clip_low: null
+  advantage_clip_high: null
+  max_val_samples: null
+  val_batch_size: null
+  seed: 42
+  use_dynamic_sampling: false
+  dynamic_sampling_max_gen_batches: 10
+  batch_multiplier: 1
+  reward_shaping:
+    enabled: false
+    overlong_buffer_length: 128
+    overlong_buffer_penalty: 1
+    max_response_length: ${policy.max_total_sequence_length}
+  adv_estimator:
+    name: "grpo"
+    normalize_rewards: ${grpo.normalize_rewards}
+    use_leave_one_out_baseline: ${grpo.use_leave_one_out_baseline}
+    minus_baseline: true
+  reward_scaling:
+    enabled: false
+    source_min: 0.0
+    source_max: 1.0
+    target_min: 0.0
+    target_max: 1.0
+  skip_reference_policy_logprobs_calculation: true
+  seq_logprob_error_threshold: null
+  invalid_tool_call_advantage: null
+  malformed_thinking_advantage: null
+  async_grpo:
+    enabled: false
+    max_trajectory_age_steps: 1
+
+# ─── Loss ────────────────────────────────────────────────────────────────────
+loss_fn:
+  reference_policy_kl_penalty: 0
+  reference_policy_kl_type: "k3"
+  kl_input_clamp_value: 20.0
+  kl_output_clamp_value: 10.0
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.2
+  ratio_clip_c: null
+  use_on_policy_kl_approximation: false
+  truncated_importance_sampling_ratio: null
+  use_importance_sampling_correction: false
+  token_level_loss: true
+
+# ─── Checkpointing ───────────────────────────────────────────────────────────
+checkpointing:
+  enabled: true
+  checkpoint_dir: "/workspace/results/grpo-to-roman"
+  metric_name: "val:accuracy"
+  higher_is_better: true
+  keep_top_k: 3
+  save_period: 5
+  checkpoint_must_save_by: null
+  save_optimizer: true
+
+# ─── Policy ──────────────────────────────────────────────────────────────────
+policy:
+  model_name: "Qwen/Qwen2.5-0.5B-Instruct"
+  tokenizer:
+    name: ${policy.model_name}
+    chat_template_kwargs: null
+  hf_config_overrides: {}
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step}, ${grpo.num_generations_per_prompt}}
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  generation_batch_size: 64
+  max_total_sequence_length: 2048
+  precision: "bfloat16"
+  max_grad_norm: 1.0
+
+  dtensor_cfg:
+    _v2: false
+    enabled: true
+    cpu_offload: false
+    sequence_parallel: false
+    activation_checkpointing: true
+    tensor_parallel_size: 1
+    context_parallel_size: 1
+    custom_parallel_plan: null
+    clear_cache_every_n_steps: null
+
+  megatron_cfg:
+    enabled: false
+
+  optimizer:
+    name: "torch.optim.AdamW"
+    kwargs:
+      lr: 5.0e-6
+      weight_decay: 0.01
+      betas: [0.9, 0.999]
+      eps: 1e-8
+
+  scheduler:
+    - name: "torch.optim.lr_scheduler.ConstantLR"
+      kwargs:
+        factor: 1.0
+        total_iters: 10000000000
+    - milestones: []
+
+  generation:
+    port_range_low: 11001
+    port_range_high: 15000
+    backend: "vllm"
+    max_new_tokens: 512
+    temperature: 0.7
+    top_p: 1.0
+    top_k: null
+    stop_token_ids: null
+    stop_strings: null
+    vllm_cfg:
+      async_engine: true
+      kv_cache_dtype: auto
+      precision: ${policy.precision}
+      tensor_parallel_size: 1
+      pipeline_parallel_size: 1
+      expert_parallel_size: 1
+      gpu_memory_utilization: 0.4
+      max_model_len: ${policy.max_total_sequence_length}
+      enforce_eager: false
+      expose_http_server: true
+      skip_tokenizer_init: false
+    vllm_kwargs: {}
+    colocated:
+      enabled: true
+      resources:
+        gpus_per_node: null
+        num_nodes: null
+
+  dynamic_batching:
+    enabled: false
+
+  sequence_packing:
+    enabled: false
+
+  make_sequence_length_divisible_by: 1
+  offload_optimizer_for_logprob: false
+
+# ─── Data ────────────────────────────────────────────────────────────────────
+data:
+  max_input_seq_length: null
+  shuffle: false
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    data_path: "/tmp/train.jsonl"
+  default:
+    dataset_name: NemoGymDataset
+    env_name: "nemo_gym"
+    prompt_file: null
+    system_prompt_file: null
+    processor: "nemo_gym_data_processor"
+
+# ─── NeMo Gym integration ────────────────────────────────────────────────────
+env:
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  nemo_gym:
+    port_range_low: 15001
+    port_range_high: 20000
+    rollout_max_attempts_to_avoid_lp_nan: 1
+    is_trajectory_collection: false
+    config_paths:
+      - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+      - resources_servers/to_roman_verifier/configs/to_roman.yaml
+      - responses_api_agents/simple_agent/configs/to_roman_agent.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          uses_reasoning_parser: false
+          extra_body:
+            chat_template_kwargs:
+              enable_thinking: false
+
+# ─── Logging ─────────────────────────────────────────────────────────────────
+logger:
+  log_dir: "/workspace/logs/grpo-to-roman"
+  num_val_samples_to_print: 2
+  wandb_enabled: false
+  tensorboard_enabled: false
+  mlflow_enabled: false
+  swanlab_enabled: false
+  monitor_gpus: true
+  wandb:
+    project: "grpo-to-roman"
+    name: "grpo-to-roman"
+  tensorboard: {}
+  mlflow:
+    experiment_name: "grpo-to-roman"
+    run_name: "grpo-to-roman"
+  gpu_monitoring:
+    collection_interval: 10
+    flush_interval: 10
+
+# ─── Cluster shape ───────────────────────────────────────────────────────────
+cluster:
+  gpus_per_node: 1
+  num_nodes: 1

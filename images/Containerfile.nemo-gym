@@ -1,0 +1,57 @@
+# NeMo Gym Ray image — CPU-only.
+# Runs NeMo Gym servers (resources server, model server, agent) on the gym RayCluster.
+# No GPU required.
+#
+# Build:  podman build -t quay.io/ksuta/nemo-gym:latest -f images/Containerfile.nemo-gym .
+# Push:   podman push quay.io/ksuta/nemo-gym:latest
+FROM quay.io/modh/ray:2.55.1-py312-cu128
+
+USER root
+WORKDIR /workspace
+
+RUN yum install -y git 2>/dev/null || apt-get install -y --no-install-recommends git 2>/dev/null || true
+
+ARG UV_VERSION=0.11.21
+RUN curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-musl.tar.gz" \
+      | tar xz -C /usr/local/bin --strip-components=1 uv-x86_64-unknown-linux-musl/uv && \
+    chmod +x /usr/local/bin/uv && \
+    uv --version
+
+RUN mkdir -p /workspace/unified-agent-eval
+
+# ── NeMo Gym ─────────────────────────────────────────────────────────────────
+ARG GYM_REPO=https://github.com/abhijeet-dhumal/Gym.git
+ARG GYM_SHA=95a0c5cdf60d1cb5aa0204cb03d37cc9113f3cec
+
+RUN git clone ${GYM_REPO} /workspace/unified-agent-eval/Gym && \
+    git -C /workspace/unified-agent-eval/Gym checkout ${GYM_SHA}
+
+# ── agent-eval-harness ───────────────────────────────────────────────────────
+ARG HARNESS_REPO=https://github.com/abhijeet-dhumal/agent-eval-harness.git
+ARG HARNESS_SHA=07a5eaf720b5f8cdc5e8d086ae1a61b1f2357727
+
+RUN git clone ${HARNESS_REPO} /workspace/unified-agent-eval/agent-eval-harness && \
+    git -C /workspace/unified-agent-eval/agent-eval-harness checkout ${HARNESS_SHA}
+
+RUN mkdir -p /workspace/unified-agent-eval/Gym/cache
+
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=0.1.0
+
+# FIPS fix for RHEL9 OpenShift nodes
+COPY scripts/fips_sitecustomize.py /workspace/unified-agent-eval/scripts/fips_sitecustomize.py
+
+RUN pip install --no-cache-dir \
+    -e /workspace/unified-agent-eval/Gym \
+    -e /workspace/unified-agent-eval/agent-eval-harness \
+    kubernetes
+
+# ── Custom resources server ──────────────────────────────────────────────────
+COPY resources_servers/to_roman_verifier/ /workspace/unified-agent-eval/Gym/resources_servers/to_roman_verifier/
+
+RUN chmod -R g+rX /workspace && \
+    chown -R 0:0 /workspace
+
+ENV PYTHONPATH=/workspace/unified-agent-eval/Gym:/workspace/unified-agent-eval/agent-eval-harness:${PYTHONPATH}
+ENV PYTHONSTARTUP=/workspace/unified-agent-eval/scripts/fips_sitecustomize.py
+
+USER 1001

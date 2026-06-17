@@ -1,0 +1,13 @@
+schema_version = "1.3"
+
+[task]
+name = "to-roman"
+description = "Write a Python function that converts integers to Roman numerals"
+
+[environment]
+
+[verifier]
+timeout_sec = 60.0
+
+[agent]
+timeout_sec = 300.0

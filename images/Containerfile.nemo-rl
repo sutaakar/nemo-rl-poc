@@ -1,0 +1,85 @@
+# NeMo RL training image — patch build on top of Abhijeet's image.
+#
+# Abhijeet's quay.io/abdhumal/nemo-rl:latest has torch/vllm/flashinfer
+# but nemo-run/ray/nemo_rl failed to install (missing hatchling).
+# This image fixes the venv and adds the missing packages.
+#
+# Build on-cluster (~5 min):
+#   cd nemo-rl-poc && oc start-build nemo-rl-to-roman --from-dir=. --follow -n ksuta-rl
+#
+FROM quay.io/abdhumal/nemo-rl:latest
+
+USER root
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=0.1.0
+
+# Fix broken venv python symlinks (point to builder-stage uv path that doesn't exist)
+RUN ln -sf /usr/local/bin/python3.13 /opt/venv/bin/python && \
+    ln -sf /opt/venv/bin/python /opt/venv/bin/python3 && \
+    ln -sf /opt/venv/bin/python /opt/venv/bin/python3.13 && \
+    sed -i 's|^home = .*|home = /usr/local/bin|' /opt/venv/pyvenv.cfg
+
+# Strip [tool.uv*] sections that cause index conflicts between packages
+COPY images/strip-uv-sources.py /tmp/strip-uv-sources.py
+RUN python3 /tmp/strip-uv-sources.py '/opt/nemo-rl/**/pyproject.toml' '/opt/agent-eval-harness/**/pyproject.toml'
+
+# Patch actor registry so NEMO_RL_PY_EXECUTABLES_SYSTEM=1 covers ALL actor classes
+COPY images/patch-actor-registry.py /tmp/patch-actor-registry.py
+RUN python3 /tmp/patch-actor-registry.py /opt/nemo-rl/nemo_rl/distributed/ray_actor_environment_registry.py
+
+# Install hatchling (nemo-run build dep), then nemo-run + other missing packages
+RUN uv pip install --python /opt/venv/bin/python pip hatchling hatch-vcs && \
+    uv pip install --python /opt/venv/bin/python --no-build-isolation \
+        --index-strategy unsafe-best-match \
+        "nemo-run @ git+https://github.com/NVIDIA-NeMo/Run@414f0077c648fde2c71bb1186e97ccbf96d6844c" && \
+    /opt/venv/bin/pip install --no-deps --no-build-isolation \
+        -e /opt/nemo-rl/3rdparty/Automodel-workspace/Automodel \
+        -e /opt/nemo-rl/3rdparty/Gym-workspace/Gym \
+        -e /opt/agent-eval-harness \
+        -e /opt/nemo-rl/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM \
+        -e /opt/nemo-rl/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge \
+        -e /opt/nemo-rl && \
+    /opt/venv/bin/pip install --no-build-isolation \
+        "ray[default]>=2.55.1" \
+        "transformers>=5.3.0,<5.4.0" accelerate datasets omegaconf hydra-core \
+        wandb tensorboard colored math-verify torchdata \
+        nvidia-ml-py tiktoken sentencepiece num2words pyzmq decord mlflow swanlab \
+        soundfile tensordict nccl4py \
+        devtools gprof2dot pydot yappi && \
+    rm -rf /root/.cache/pip /root/.cache/uv /tmp/pip-* /tmp/uv-*
+
+# Our custom recipe, resources server, agent config, and training data
+COPY runs/ /opt/nemo-rl/runs/
+COPY resources_servers/to_roman_verifier/ /opt/nemo-rl/3rdparty/Gym-workspace/Gym/resources_servers/to_roman_verifier/
+COPY responses_api_agents/simple_agent/configs/to_roman_agent.yaml \
+     /opt/nemo-rl/3rdparty/Gym-workspace/Gym/responses_api_agents/simple_agent/configs/to_roman_agent.yaml
+COPY data/train.jsonl /tmp/train.jsonl
+
+# NemoGym venv stubs: skip_venv_if_present=True + pre-created .venv dirs
+# so NemoGym doesn't try to create isolated venvs at runtime
+RUN sed -i 's/skip_venv_if_present: bool = False/skip_venv_if_present: bool = True/' \
+        /opt/nemo-rl/3rdparty/Gym-workspace/Gym/nemo_gym/global_config.py && \
+    for dir in responses_api_models/vllm_model \
+               resources_servers/to_roman_verifier \
+               responses_api_agents/simple_agent; do \
+        base="/opt/nemo-rl/3rdparty/Gym-workspace/Gym/$dir"; \
+        mkdir -p "$base/.venv/bin" "$base/.venv/lib/python3.12"; \
+        ln -sf /opt/venv/bin/python "$base/.venv/bin/python"; \
+        printf 'VIRTUAL_ENV="%s/.venv"\nexport VIRTUAL_ENV\n' "$base" > "$base/.venv/bin/activate"; \
+        ln -sf /opt/venv/lib/python3.12/site-packages "$base/.venv/lib/python3.12/site-packages" 2>/dev/null || \
+        ln -sf /opt/venv/lib/python3.13/site-packages "$base/.venv/lib/python3.12/site-packages"; \
+    done
+
+# Remove opencv-python-headless — its bundled libssl fails FIPS self-test (SIGABRT)
+RUN /opt/venv/bin/pip uninstall -y opencv-python-headless || true
+
+RUN chmod -R a+w /opt/nemo-rl /opt/venv
+
+ENV PATH="/opt/venv/bin:${PATH}"
+ENV VIRTUAL_ENV=/opt/venv
+ENV PYTHONPATH="/opt/venv/lib/python3.13/site-packages:/opt/nemo-rl"
+ENV HF_HOME=/workspace/hf-cache
+ENV RAY_USAGE_STATS_ENABLED=0
+ENV NEMO_RL_PY_EXECUTABLES_SYSTEM=1
+ENV TORCH_CUDA_ARCH_LIST="8.0 9.0 10.0"
+
+WORKDIR /workspace

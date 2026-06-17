@@ -1,0 +1,220 @@
+# K8s infra for GRPO + to_roman on OpenShift.
+#
+# Topology: Coupled (NemoGym actor on training cluster)
+#   - gym cluster:      nemo-gym  ($GYM_NAMESPACE) — existing CPU RayCluster
+#   - training cluster: nemo-rl-to-roman ($RL_NAMESPACE) — created per-run
+#
+# Prerequisites:
+#   1. make deploy-gym    (namespace, RBAC, RayCluster)
+#   2. make deploy-rl     (namespace, SCC, PVC)
+#   3. make secrets-rl    (HF_TOKEN)
+#
+# Run:
+#   source .env
+#   nrl-k8s run runs/grpo-to-roman/recipe.yaml \
+#     --infra runs/grpo-to-roman/infra.yaml \
+#     --raycluster --wait
+
+# ─── Top-level infra ─────────────────────────────────────────────────────────
+namespace: ksuta-rl
+image: image-registry.openshift-image-registry.svc:5000/ksuta-rl/nemo-rl:latest
+
+serviceAccount: default
+
+# ─── Launch mode ─────────────────────────────────────────────────────────────
+launch:
+  mode: attach
+  attach:
+    gym: nemo-gym
+
+  codeSource: image
+  codePath: /opt/nemo-rl
+
+  entrypoint: |
+    set -eu
+    cd /opt/nemo-rl
+    python -u examples/nemo_gym/run_grpo_nemo_gym.py \
+      --config runs/grpo-to-roman/recipe.yaml
+
+  runMode: batch
+  peerWatcher: true
+
+  env:
+    PYTHONPATH: "/opt/venv/lib/python3.13/site-packages:/opt/nemo-rl"
+    NEMO_RL_PY_EXECUTABLES_SYSTEM: "1"
+
+# ─── Submission ──────────────────────────────────────────────────────────────
+submit:
+  submitter: exec
+  execTmpDir: /tmp
+
+# ─── Storage ─────────────────────────────────────────────────────────────────
+workspace:
+  kind: pvc
+  pvcName: nemo-rl-workspace
+  mountPath: /workspace
+
+checkpoints:
+  kind: pvc
+  pvcName: nemo-rl-workspace
+  mountPath: /workspace/results
+
+hf_cache:
+  kind: pvc
+  pvcName: nemo-rl-workspace
+  mountPath: /workspace/hf-cache
+
+# ─── Clusters ────────────────────────────────────────────────────────────────
+
+kuberay:
+  gym:
+    name: nemo-gym
+    spec:
+      rayVersion: "2.55.1"
+      headGroupSpec:
+        rayStartParams:
+          dashboard-host: "0.0.0.0"
+          num-gpus: "0"
+          block: "true"
+        template:
+          spec:
+            containers:
+              - name: ray-head
+                image: quay.io/abdhumal/nemo-gym:latest
+
+  training:
+    name: nemo-rl-to-roman
+    labels:
+      app: nemo-rl-training
+    spec:
+      rayVersion: "2.55.1"
+      enableInTreeAutoscaling: false
+
+      headGroupSpec:
+        serviceType: ClusterIP
+        rayStartParams:
+          dashboard-host: "0.0.0.0"
+          num-gpus: "0"
+          block: "true"
+        template:
+          spec:
+            containers:
+              - name: ray-head
+                image: image-registry.openshift-image-registry.svc:5000/ksuta-rl/nemo-rl:latest
+                imagePullPolicy: Always
+                resources:
+                  requests: { cpu: "4", memory: "16Gi" }
+                  limits:   { cpu: "4", memory: "16Gi" }
+                env:
+                  - name: RAY_USAGE_STATS_ENABLED
+                    value: "0"
+                  - name: RAY_CLUSTER_NAME
+                    value: nemo-rl-to-roman
+                  - name: HF_HOME
+                    value: /workspace/hf-cache
+                  - name: NCCL_DEBUG
+                    value: WARN
+                  - name: RAY_memory_monitor_refresh_ms
+                    value: "0"
+                  - name: NEMO_RL_PY_EXECUTABLES_SYSTEM
+                    value: "1"
+                  - name: PYTHONPATH
+                    value: "/opt/venv/lib/python3.13/site-packages:/opt/nemo-rl"
+                ports:
+                  - { containerPort: 6379,  name: gcs-server }
+                  - { containerPort: 8265,  name: dashboard }
+                  - { containerPort: 10001, name: client }
+                volumeMounts:
+                  - { mountPath: /workspace,               name: workspace }
+                  - { mountPath: /workspace/hf-cache,      name: workspace, subPath: hf-cache }
+                  - { mountPath: /tmp,  name: tmp }
+                  - { mountPath: /home/ray, name: home }
+            volumes:
+              - name: workspace
+                persistentVolumeClaim:
+                  claimName: nemo-rl-workspace
+              - name: tmp
+                emptyDir: {}
+              - name: home
+                emptyDir: {}
+
+      workerGroupSpecs:
+        - groupName: gpu-workers
+          replicas: 1
+          minReplicas: 1
+          maxReplicas: 1
+          rayStartParams:
+            num-gpus: "1"
+            block: "true"
+          template:
+            spec:
+              nodeSelector:
+                nvidia.com/gpu.product: NVIDIA-A100-SXM4-80GB
+              tolerations:
+                - key: nvidia.com/gpu
+                  operator: Exists
+                  effect: NoSchedule
+              containers:
+                - name: ray-worker
+                  image: image-registry.openshift-image-registry.svc:5000/ksuta-rl/nemo-rl:latest
+                  imagePullPolicy: Always
+                  resources:
+                    requests:
+                      cpu: "12"
+                      memory: "80Gi"
+                      nvidia.com/gpu: "1"
+                    limits:
+                      cpu: "16"
+                      memory: "100Gi"
+                      nvidia.com/gpu: "1"
+                  env:
+                    - name: RAY_USAGE_STATS_ENABLED
+                      value: "0"
+                    - name: HF_HOME
+                      value: /workspace/hf-cache
+                    - name: NCCL_DEBUG
+                      value: WARN
+                    - name: RAY_memory_monitor_refresh_ms
+                      value: "0"
+                    - name: NVIDIA_VISIBLE_DEVICES
+                      value: all
+                    - name: TMPDIR
+                      value: /tmp
+                    - name: NEMO_RL_PY_EXECUTABLES_SYSTEM
+                      value: "1"
+                    - name: PYTHONPATH
+                      value: "/opt/venv/lib/python3.13/site-packages:/opt/nemo-rl"
+                  volumeMounts:
+                    - { mountPath: /workspace,               name: workspace }
+                    - { mountPath: /workspace/hf-cache,      name: workspace, subPath: hf-cache }
+                    - { mountPath: /tmp,       name: tmp }
+                    - { mountPath: /home/ray,  name: home }
+                    - { mountPath: /.local,    name: dotlocal }
+                    - { mountPath: /.cache,    name: dotcache }
+              volumes:
+                - name: workspace
+                  persistentVolumeClaim:
+                    claimName: nemo-rl-workspace
+                - name: tmp
+                  emptyDir: {}
+                - name: home
+                  emptyDir: {}
+                - name: dotlocal
+                  emptyDir: {}
+                - name: dotcache
+                  emptyDir: {}
+
+# ─── Resource profiles ───────────────────────────────────────────────────────
+resources:
+  training:
+    worker:
+      gpu: 1
+      cpu: "12"
+      memory: "80Gi"
+  gym:
+    head:
+      cpu: "2"
+      memory: "8Gi"
+    worker:
+      cpu: "2"
+      memory: "8Gi"

@@ -1,0 +1,17 @@
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: nemo-rl-to-roman
+  namespace: ${RL_NAMESPACE}
+spec:
+  output:
+    to:
+      kind: ImageStreamTag
+      name: nemo-rl:latest
+  source:
+    type: Binary
+  strategy:
+    type: Docker
+    dockerStrategy:
+      dockerfilePath: images/Containerfile.nemo-rl
